@@ -4937,12 +4937,16 @@ function skDrawViewportFlights(host,boards,step,paused){
  skDrawPopScores(l,step,paused);
 }
 const skCellRow=b=>b.row??b.r,skCellCol=b=>b.col??b.c,skCellKey=b=>skCellRow(b)+":"+skCellCol(b);
-function skGridNeighbors(grid,b){const r=skCellRow(b),c=skCellCol(b);const dirs=r%2?[[-1,0],[-1,1],[0,-1],[0,1],[1,0],[1,1]]:[[-1,-1],[-1,0],[0,-1],[0,1],[1,-1],[1,0]];return dirs.map(([dr,dc])=>grid.find(q=>skCellRow(q)===r+dr&&skCellCol(q)===c+dc)).filter(Boolean);}
+// An Arcade row insertion flips the stagger phase. Existing bubbles keep
+// their column and x coordinate, while every row moves down exactly one slot.
+// Multiplayer grids retain their own ordinary even/odd layout.
+function skGridRowParity(r,grid=bubbles){return (r+(isArcadeMode&&grid===bubbles?skArcadeRows:0))%2;}
+function skGridNeighbors(grid,b){const r=skCellRow(b),c=skCellCol(b);const dirs=skGridRowParity(r,grid)?[[-1,0],[-1,1],[0,-1],[0,1],[1,0],[1,1]]:[[-1,-1],[-1,0],[0,-1],[0,1],[1,-1],[1,0]];return dirs.map(([dr,dc])=>grid.find(q=>skCellRow(q)===r+dr&&skCellCol(q)===c+dc)).filter(Boolean);}
 function skGridFlood(grid,starts,match=false){const seen=new Set(),queue=[...starts],out=[];for(let i=0;i<queue.length;i++){const b=queue[i],k=skCellKey(b);if(seen.has(k))continue;seen.add(k);out.push(b);for(const n of skGridNeighbors(grid,b))if(!match||(starts[0].color==null?n.color==null:n.color===starts[0].color))queue.push(n);}return out;}
 function skBoardLanding(grid,x,y,dx,dy){
  let row=Math.max(0,Math.round((y-dy*.5-RADIUS)/ROW_HEIGHT)),col;
- do{const off=row%2?RADIUS:0;col=Math.max(0,Math.min(row%2?9:10,Math.round((x-dx*.5-RADIUS-off)/(RADIUS*2))));if(!grid.some(b=>skCellRow(b)===row&&skCellCol(b)===col))break;row++;}while(true);
- return {row,col,...getGridCoords(row,col)};
+ do{const parity=skGridRowParity(row,grid),off=parity?RADIUS:0;col=Math.max(0,Math.min(parity?9:10,Math.round((x-dx*.5-RADIUS-off)/(RADIUS*2))));if(!grid.some(b=>skCellRow(b)===row&&skCellCol(b)===col))break;row++;}while(true);
+ return {row,col,...getGridCoords(row,col,grid)};
 }
 let skPopBatch=null,skPendingAmmoFailure=false,skPopEpoch=0;
 function skResetPopBatch(){
@@ -5016,7 +5020,7 @@ function skStartArcade(){
   lives=1;startMode("puzzle");ammo=Infinity;updateAmmo();setBrowserTitle("🕹️ SK's Bubble Shooter — Arcade");startHurryTimer();
  },2500,false);
 }
-function skArcadeRow(r){for(let c=0;c<(r%2?10:11);c++){bubbles.push({row:r,col:c,...getGridCoords(r,c),color:ALL_COLORS[Math.floor(Math.random()*Math.min(8,4+Math.floor(skArcadeRows/8)))]});}}
+function skArcadeRow(r){for(let c=0;c<(skGridRowParity(r)?10:11);c++){bubbles.push({row:r,col:c,...getGridCoords(r,c),color:ALL_COLORS[Math.floor(Math.random()*Math.min(8,4+Math.floor(skArcadeRows/8)))]});}}
 function skSetupArcade(){
  skArcadeRows=0;skArcadeRemaining=SK_ARCADE_ROW_INTERVAL;
  lastTimeMs=performance.now();
@@ -5024,9 +5028,11 @@ function skSetupArcade(){
  for(let r=0;r<4;r++)skArcadeRow(r);
 }
 function skArcadeAddRows(){
- // Maintain even/odd hex-grid adjacency when scrolling the grid.
- for(const b of bubbles){b.row+=2;Object.assign(b,getGridCoords(b.row,b.col));}
- skArcadeRow(0);skArcadeRow(1);skArcadeRows+=2;initialBubbleCount=bubbles.length;
+ // Flip the stagger phase before shifting so the existing x positions and
+ // all hex-grid neighbor relationships remain unchanged.
+ skArcadeRows++;
+ for(const b of bubbles){b.row++;Object.assign(b,getGridCoords(b.row,b.col));}
+ skArcadeRow(0);initialBubbleCount=bubbles.length;
  skArcadeRemaining=SK_ARCADE_ROW_INTERVAL;updateAmmo();updateProgressBar();
  if(bubbles.some(b=>b.y>=DEADLINE))triggerFail("The arcade bubbles reached the red line!");
 }
@@ -8722,8 +8728,8 @@ document.getElementById('debugInput').addEventListener('keydown', async (e) => {
 });
 function drawDeadlineGridRow() {
     const r = DEADLINE_ROW;
-    const offset = (r % 2 === 0) ? 0 : RADIUS;
-    const cols = (r % 2 === 0) ? 11 : 10;
+    const offset = skGridRowParity(r) ? RADIUS : 0;
+    const cols = skGridRowParity(r) ? 10 : 11;
     const y = RADIUS + r * ROW_HEIGHT;
     ctx.save();
     ctx.strokeStyle = "rgba(255, 0, 0, 0.9)";
@@ -8752,8 +8758,8 @@ function drawGridOverlay() {
     }
     // bubble columns
     for (let r = 0; r < 15; r++) {
-        const offset = (r % 2 === 0) ? 0 : RADIUS;
-        const cols = (r % 2 === 0) ? 11 : 10;
+        const offset = skGridRowParity(r) ? RADIUS : 0;
+        const cols = skGridRowParity(r) ? 10 : 11;
         for (let c = 0; c < cols; c++) {
             const x = RADIUS + offset + c * RADIUS * 2;
             const y = RADIUS + r * ROW_HEIGHT;
@@ -9151,6 +9157,7 @@ function isBubbleSupported(bubble) {
     if (bubble.row === 0)
         return true;
     // Adjacent positions (hex grid)
+    if (isArcadeMode) return skGridNeighbors(bubbles,bubble).length > 0;
     const neighbors = bubbles.filter(b => Math.abs(b.row - bubble.row) <= 1 &&
         Math.abs(b.col - bubble.col) <= 1 &&
         b !== bubble);
@@ -9614,7 +9621,7 @@ function updateChainPendingFallPreview(chain, nextPopIndex) {
     let qi = 0;
     while (qi < queue.length) {
         const curr = queue[qi++];
-        const dirs = (curr.row % 2 === 0)
+        const dirs = (skGridRowParity(curr.row) === 0)
             ? [[-1, -1], [-1, 0], [0, -1], [0, 1], [1, -1], [1, 0]]
             : [[-1, 0], [-1, 1], [0, -1], [0, 1], [1, 0], [1, 1]];
         dirs.forEach(([dr, dc]) => {
@@ -10932,9 +10939,9 @@ function isCellOccupied(row, col, ignoreBubble) {
 }
 function getSnapPreview(x, y) {
     let row = Math.max(0, Math.round((y - RADIUS) / ROW_HEIGHT));
-    let offset = (row % 2 === 0) ? 0 : RADIUS;
+    let offset = skGridRowParity(row) ? RADIUS : 0;
     let col = Math.round((x - RADIUS - offset) / (RADIUS * 2));
-    col = Math.max(0, Math.min(row % 2 === 0 ? 10 : 9, col));
+    col = Math.max(0, Math.min(skGridRowParity(row) ? 9 : 10, col));
     const coords = getGridCoords(row, col);
     const occupied = bubbles.some(b => b.row === row && b.col === col);
     return {
@@ -12323,7 +12330,7 @@ function startFromCustom() {
 function hasParentAbove(r, c) {
     if (r === 0)
         return true;
-    const parents = (r % 2 === 0)
+    const parents = (skGridRowParity(r) === 0)
         ? [[r - 1, c - 1], [r - 1, c]]
         : [[r - 1, c], [r - 1, c + 1]];
     return parents.some(([pr, pc]) => bubbles.some(b => b.row === pr && b.col === pc));
@@ -12437,7 +12444,7 @@ function shouldPlaceBubble(r, c) {
 }
 function createRow(r) {
     const patternType = levelPattern; // decided per level
-    for (let c = 0; c < (r % 2 === 0 ? 11 : 10); c++) {
+    for (let c = 0; c < (skGridRowParity(r) ? 10 : 11); c++) {
         if (!shouldPlaceBubble(r, c))
             continue;
         let color;
@@ -12763,8 +12770,8 @@ function createRow(r) {
         bubbles.push(bubble);
     }
 }
-function getGridCoords(r, c) {
-    const off = (r % 2 === 0) ? 0 : RADIUS;
+function getGridCoords(r, c, grid=bubbles) {
+    const off = skGridRowParity(r,grid) ? RADIUS : 0;
     return {
         x: RADIUS + (c * RADIUS * 2) + off,
         y: RADIUS + (r * ROW_HEIGHT)
@@ -16299,6 +16306,30 @@ function createSK3DBackdrop() {
     scene.add(stars);
     return { wrapper, scene, camera, renderer, stars, glowBars, materials: { floor: [floorMat], wall: [sideWallMat], back: [wallMat] } };
 }
+function sk3DMakeBoardGrid(T,w,h,depth,isContainer,phase=0) {
+    const gridpts = [];
+    if (!isContainer) {
+        const gridZ = -depth / 2 + 5;
+        for (let r = 0; r < 15; r++) {
+            const y = RADIUS + r * ROW_HEIGHT;
+            gridpts.push(-w / 2, h / 2 - y, gridZ, w / 2, h / 2 - y, gridZ);
+            const offset = ((r + phase) % 2) ? RADIUS : 0;
+            const cols = ((r + phase) % 2) ? 10 : 11;
+            for (let c = 0; c < cols; c++) {
+                const cx = RADIUS + offset + c * RADIUS * 2 - w / 2;
+                const cy = h / 2 - y;
+                const segments = 28;
+                for (let n = 0; n < segments; n++) {
+                    const a = n * Math.PI * 2 / segments, b = (n + 1) * Math.PI * 2 / segments;
+                    gridpts.push(cx + Math.cos(a) * RADIUS, cy + Math.sin(a) * RADIUS, gridZ, cx + Math.cos(b) * RADIUS, cy + Math.sin(b) * RADIUS, gridZ);
+                }
+            }
+        }
+    }
+    const gridGeo = new T.BufferGeometry();
+    gridGeo.setAttribute('position', new T.Float32BufferAttribute(gridpts, 3));
+    return gridGeo;
+}
 function createSK3DStage(source, depth, opts = {}) {
     const T = window.THREE, w = source.width, h = source.height, isContainer = Boolean(opts.isContainer);
     const scene = new T.Scene();
@@ -16355,29 +16386,11 @@ function createSK3DStage(source, depth, opts = {}) {
     // Mirror the real Canvas2D grid rather than drawing a different 40px square grid.
     // The original puzzle uses 34px staggered rows, 20px bubble radii and
     // alternating 11/10 bubble positions; the 2D container has no grid.
-    const gridpts = [];
-    if (!isContainer) {
-        const gridZ = -depth / 2 + 5;
-        for (let r = 0; r < 15; r++) {
-            const y = RADIUS + r * ROW_HEIGHT;
-            gridpts.push(-w / 2, h / 2 - y, gridZ, w / 2, h / 2 - y, gridZ);
-            const offset = (r % 2 === 0) ? 0 : RADIUS;
-            const cols = (r % 2 === 0) ? 11 : 10;
-            for (let c = 0; c < cols; c++) {
-                const cx = RADIUS + offset + c * RADIUS * 2 - w / 2;
-                const cy = h / 2 - y;
-                const segments = 28;
-                for (let n = 0; n < segments; n++) {
-                    const a = n * Math.PI * 2 / segments, b = (n + 1) * Math.PI * 2 / segments;
-                    gridpts.push(cx + Math.cos(a) * RADIUS, cy + Math.sin(a) * RADIUS, gridZ, cx + Math.cos(b) * RADIUS, cy + Math.sin(b) * RADIUS, gridZ);
-                }
-            }
-        }
-    }
-    const gridGeo = new T.BufferGeometry();
-    gridGeo.setAttribute('position', new T.Float32BufferAttribute(gridpts, 3));
+    const gridPhase = isContainer ? 0 : skGridRowParity(0);
+    const gridGeo = sk3DMakeBoardGrid(T,w,h,depth,isContainer,gridPhase);
     const gridOverlay = new T.LineSegments(gridGeo, new T.LineBasicMaterial({ color: 0x00ffcc, transparent: true, opacity: .25, depthWrite: false }));
     gridOverlay.name = 'SK3DExact2DGrid';
+    gridOverlay.userData.skGridPhase = gridPhase;
     gridOverlay.visible = !isContainer && Boolean(showGrid);
     scene.add(gridOverlay);
     const danger = new T.Mesh(new T.BoxGeometry(w - 8, 3, 3), new T.MeshBasicMaterial({ color: 0xff3535 }));
@@ -17547,9 +17560,17 @@ renderSK3D = function () {
     sk3DSetActiveBoards(play, two);
     // The 3D grid must follow the exact same showGrid setting as Canvas2D.
     for (const st of [scenes.game, scenes.container]) {
-        const grid = st.scene.getObjectByName('SK3DExact2DGrid');
-        if (grid)
+        const grid = st.skSharedGroup?.getObjectByName('SK3DExact2DGrid') || st.scene.getObjectByName('SK3DExact2DGrid');
+        if (grid) {
             grid.visible = Boolean(play && showGrid && !st.isContainer);
+            const phase = st.isContainer ? 0 : skGridRowParity(0);
+            if (!st.isContainer && grid.userData.skGridPhase !== phase) {
+                const oldGeometry = grid.geometry;
+                grid.geometry = sk3DMakeBoardGrid(window.THREE,st.source.width,st.source.height,st.depth,false,phase);
+                grid.userData.skGridPhase = phase;
+                oldGeometry.dispose();
+            }
+        }
     }
     // Both visual boards use the same 440x640 game-coordinate scale and depth.
     shared.puzzle.scale.set(1, 1, 1);
