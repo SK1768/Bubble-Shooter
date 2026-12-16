@@ -5005,7 +5005,7 @@ function skBubbleTrail(b){
  b.trailX=b.x;b.trailY=b.y;
  particles.push({x:b.x,y:b.y,vx:0,vy:0,gravity:0,life:.64,color:b.color||"#e8f7ff",size:6});
 }
-const SK_ARCADE_ROW_INTERVAL = 7;
+const SK_ARCADE_ROW_INTERVAL = 15;
 let skArcadeRows=0,skArcadeRemaining=SK_ARCADE_ROW_INTERVAL;
 function skStartArcade(){
  if(!skPuzzleUnlocked()||isLoading)return;
