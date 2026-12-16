@@ -4840,7 +4840,14 @@ function skUpdateUnlocks(){
  if(el) el.textContent=skPuzzleUnlocked()?"All extra puzzle modes unlocked!":skPuzzleClears.size+"/"+SK_PUZZLE_TOTAL+" puzzles cleared · Unlock Puzzle (R), Arcade, Daily Puzzle and Container Mode";
 }
 function skIsFixedPuzzle(){return mode==="puzzle"&&!isPuzzleR&&!isArcadeMode&&!isCampaignMode&&!containerMode&&!isSecretLevel&&!isDailyPuzzle&&!isCustomMode&&!isPlaytesting;}
-function skRecordPuzzleClear(){if(Number.isInteger(level)&&level>=1&&level<=SK_PUZZLE_TOTAL){skPuzzleClears.add(level);localStorage.setItem("skFixedPuzzleCompleted",JSON.stringify([...skPuzzleClears]));skUpdateUnlocks();}}
+function skRecordPuzzleClear(){
+ if(!Number.isInteger(level)||level<1||level>SK_PUZZLE_TOTAL)return;
+ const isNew=!skPuzzleClears.has(level);
+ skPuzzleClears.add(level);
+ localStorage.setItem("skFixedPuzzleCompleted",JSON.stringify([...skPuzzleClears]));
+ skUpdateUnlocks();
+ if(isNew&&typeof window.bubbleCloudUnlockProgressChanged==="function")window.bubbleCloudUnlockProgressChanged();
+}
 function skBuildFixedPuzzle(){
  const layout=SK_FIXED_LEVELS[Math.max(0,Math.min(SK_PUZZLE_TOTAL-1,Number(level)-1))];
  const colors=[ALL_COLORS[0],ALL_COLORS[5],ALL_COLORS[3],ALL_COLORS[2],ALL_COLORS[7],ALL_COLORS[1],ALL_COLORS[11],ALL_COLORS[9]];
@@ -14657,6 +14664,8 @@ addSecretLevelButton();
   <div>
 <button onclick="bubbleSyncAchievements()">🏆 Sync achievements &amp; stats</button>
 </div>
+  <p id="bubbleUnlockSummary" class="account-note">🧩 Puzzle completion and mode unlocks are saved locally.</p>
+  <div><button onclick="bubbleSyncUnlockedModes()">🧩 Sync unlocked modes</button></div>
   <p id="bubbleThemeSummary" class="account-note">🎨 Colour settings are stored locally until cloud sync is ready.</p>
   <div>
 <button onclick="bubbleSyncTheme()">🎨 Sync Colour Studio settings</button>
@@ -14688,7 +14697,7 @@ addSecretLevelButton();
 <script type="module">
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js';
 import { getAuth, GoogleAuthProvider, signInWithCredential, signInWithPopup, signInWithRedirect, getRedirectResult, onAuthStateChanged, setPersistence, browserLocalPersistence, signOut } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-auth.js';
-import { getFirestore, doc, getDoc, setDoc, getDocs, deleteDoc, collection } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js';
+import { getFirestore, doc, getDoc, setDoc, getDocs, deleteDoc, collection, runTransaction } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js';
 // Firebase Console > Project settings > Your apps > Web app configuration.
 // These public web identifiers are NOT passwords. Firestore rules enforce privacy.
 const firebaseConfig = {
@@ -14704,6 +14713,103 @@ const configured = !Object.values(firebaseConfig).some(v => String(v).startsWith
 const $ = id => document.getElementById(id);
 let auth, db, activeUser = null, busy = false;
 let cloudDeleteInProgress = false;
+// Invalidate in-flight unlock sync when the account changes or deletion starts.
+let unlockSyncEpoch = 0;
+let unlockSyncJob = null;
+function invalidateUnlockSync() {
+    unlockSyncEpoch++;
+    unlockSyncJob = null;
+}
+function unlockStatus(message) {
+    const el = $('bubbleUnlockSummary');
+    if (el) el.textContent = message;
+}
+function validPuzzleClears(values) {
+    return Array.isArray(values) ? values.filter(n => Number.isInteger(n) && n >= 1 && n <= SK_PUZZLE_TOTAL) : [];
+}
+function mergePuzzleClears(...lists) {
+    return [...new Set(lists.flatMap(validPuzzleClears))].sort((a, b) => a - b);
+}
+function synchronizeUnlockedModes(uid = activeUser?.uid) {
+    if (!uid || !db || cloudDeleteInProgress || activeUser?.uid !== uid)
+        return Promise.resolve(false);
+    if (unlockSyncJob && unlockSyncJob.uid === uid) {
+        unlockSyncJob.again = true;
+        return unlockSyncJob.promise;
+    }
+    const job = { uid, epoch: unlockSyncEpoch, again: false, promise: null };
+    unlockSyncJob = job;
+    const current = () => unlockSyncEpoch === job.epoch && activeUser?.uid === uid && !cloudDeleteInProgress;
+    job.promise = (async () => {
+        let succeeded = false;
+        do {
+            job.again = false;
+            if (!current()) return false;
+            unlockStatus('🧩 Syncing puzzle completion and unlocked modes...');
+            try {
+                const local = mergePuzzleClears([...skPuzzleClears]);
+                const resetRef = doc(db, 'bubbleUsers', uid, 'progress', 'achievements');
+                const modesRef = doc(db, 'bubbleUsers', uid, 'progress', 'unlockedModes');
+                // Read the deletion marker and update the completion set atomically.
+                // Firestore retries if another device changes either document.
+                const result = await runTransaction(db, async transaction => {
+                    if (!current()) return null;
+                    const reset = await transaction.get(resetRef);
+                    if (!current()) return null;
+                    if (reset.data()?.cloudReset === true) return { paused: true };
+                    const remote = await transaction.get(modesRef);
+                    if (!current()) return null;
+                    const data = remote.data() || {};
+                    const completedLevels = mergePuzzleClears(local, data.completedLevels);
+                    const unlocked = completedLevels.length >= SK_PUZZLE_TOTAL;
+                    const next = {
+                        completedLevels,
+                        puzzleR: unlocked,
+                        arcade: unlocked,
+                        dailyPuzzle: unlocked,
+                        container: unlocked
+                    };
+                    // Avoid spending a write for an unchanged document.
+                    if (JSON.stringify(data.completedLevels) !== JSON.stringify(completedLevels) ||
+                        ['puzzleR', 'arcade', 'dailyPuzzle', 'container'].some(key => data[key] !== next[key])) {
+                        transaction.set(modesRef, { ...next, updatedAt: Date.now() }, { merge: true });
+                    }
+                    return next;
+                });
+                if (!current() || !result) return false;
+                if (result.paused) {
+                    unlockStatus('🧩 Cloud mode sync paused after deletion. Local progress is safe.');
+                    if ($('bubbleResumeCloudButton')) $('bubbleResumeCloudButton').style.display = 'inline-block';
+                    return false;
+                }
+                // Keep levels completed while the network request was in flight.
+                const merged = mergePuzzleClears([...skPuzzleClears], result.completedLevels);
+                skPuzzleClears = new Set(merged);
+                localStorage.setItem('skFixedPuzzleCompleted', JSON.stringify(merged));
+                skUpdateUnlocks();
+                if (merged.length !== result.completedLevels.length) job.again = true;
+                unlockStatus('🧩 ' + merged.length + '/' + SK_PUZZLE_TOTAL + ' puzzles synced' +
+                    (skPuzzleUnlocked() ? ' · All extra modes unlocked!' : ''));
+                succeeded = true;
+            } catch (err) {
+                if (current()) {
+                    console.warn('Unlocked modes cloud sync:', err);
+                    unlockStatus('⚠️ Mode sync failed. Progress remains saved locally. Retry when connected.');
+                }
+                return false;
+            }
+        } while (job.again && current());
+        return succeeded;
+    })().finally(() => {
+        if (unlockSyncJob === job) unlockSyncJob = null;
+    });
+    return job.promise;
+}
+window.bubbleCloudUnlockProgressChanged = () => { void synchronizeUnlockedModes(); };
+window.bubbleSyncUnlockedModes = () => {
+    if (requireAccount()) void synchronizeUnlockedModes();
+};
+window.addEventListener('online', () => { void synchronizeUnlockedModes(); });
 // This per-account tombstone is stored in the existing achievements document.
 // It prevents OTHER DEVICES from silently restoring deleted cloud data.
 async function cloudWriteAllowed(uid, showMessage = false) {
@@ -14742,6 +14848,7 @@ async function refreshCloudResetStatus(uid) {
             cloudStatus('☁️ Cloud data deleted. Automatic uploads are paused for this account.');
             showAchievementCloudStatus('🏆 Cloud achievements cleared. Local achievements remain on this device.');
             themeStatus('🎨 Cloud colours cleared. Local colours remain on this device.');
+            unlockStatus('🧩 Cloud mode sync paused after deletion. Local progress is safe.');
         }
         return reset;
     }
@@ -14754,7 +14861,7 @@ async function refreshCloudResetStatus(uid) {
 window.bubbleResumeCloudSync = () => safeAction(async () => {
     if (!requireAccount())
         return;
-    if (!confirm('Resume cloud syncing? Your local save data, achievements, statistics and colours can be uploaded to your Google account again.'))
+    if (!confirm('Resume cloud syncing? Your local save data, achievements, statistics, unlocked modes and colours can be uploaded to your Google account again.'))
         return;
     const uid = activeUser.uid;
     // Removing the reset marker is an EXPLICIT action; never do this just by logging in.
@@ -14766,6 +14873,7 @@ window.bubbleResumeCloudSync = () => safeAction(async () => {
     themeReadyUid = null;
     await syncShopOnSignIn(uid);
     await synchronizeAchievements(uid);
+    await synchronizeUnlockedModes(uid);
     await syncTheme();
     await syncVisualPreferences(true);
     cloudStatus('☁️ Cloud syncing resumed. Upload save slots manually or continue playing to create new checkpoints.');
@@ -15448,7 +15556,7 @@ window.bubbleDeleteAllCloudData = async () => {
     if (!confirm('Are you sure you want to delete all your cloud and local data?'))
         return;
     if (!confirm('This will permanently erase cloud save slots, checkpoints, achievements, ' +
-        'statistics, Colour Studio settings, and local saves/images ' +
+        'statistics, unlocked modes, Colour Studio settings, and local saves/images ' +
         'on THIS browser. Other devices will keep its own local data. Do you really want to continue?'))
         return;
     if (!confirm('FINAL WARNING: This is not a joke! Your cloud data and local data\'s saves/settings will be ' +
@@ -15456,6 +15564,7 @@ window.bubbleDeleteAllCloudData = async () => {
         return;
     busy = true;
     cloudDeleteInProgress = true;
+    invalidateUnlockSync();
     const uid = activeUser.uid;
     const status = $('bubbleDeleteCloudStatus');
     const btn = $('bubbleDeleteCloudButton');
@@ -15491,7 +15600,8 @@ window.bubbleDeleteAllCloudData = async () => {
             ['checkpoints', 'container_checkpoint'],
             ['preferences', 'colourStudio'],
             ['preferences', 'visualSettings'],
-            ['progress', 'shop']
+            ['progress', 'shop'],
+            ['progress', 'unlockedModes']
         ];
         for (const [group, key] of paths) {
             await deleteDoc(doc(db, 'bubbleUsers', uid, group, key));
@@ -15570,6 +15680,7 @@ window.bubbleOpenAccountSettings = async () => {
     $('bubbleAccountDetails').textContent = (activeUser.displayName || 'Player') + '\n(' + (activeUser.email || 'Google account') + ")";
     $('bubbleAccountDialog').style.display = 'flex';
     $('bubbleCloudSummary').textContent = 'Logged in. Local saves and cloud saves are separate until synchronised.';
+    void synchronizeUnlockedModes(activeUser.uid);
     // Do not replace a completed (or failed) achievement sync status with a permanent 'Checking...' label.
     // The login handler already starts achievement synchronization; retry if it has not completed.
     if (progressSyncBusy) {
@@ -15693,8 +15804,10 @@ if (configured) {
                 clearTimeout(themeSyncTimer);
                 themeSyncTimer = null;
             }
-            if (prior !== user?.uid)
+            if (prior !== user?.uid) {
                 pendingCloudCategoryResets.clear();
+                invalidateUnlockSync();
+            }
             activeUser = user;
             updateCard();
             cloudStatus(user ? '✅ Google account connected. Cloud saves enabled.' : 'Not logged in. Your local saves are available.');
@@ -15705,6 +15818,7 @@ if (configured) {
                     const reset = await refreshCloudResetStatus(user.uid);
                     if (activeUser?.uid !== user.uid || reset)
                         return;
+                    void synchronizeUnlockedModes(user.uid);
                     await syncShopOnSignIn(user.uid);
                     await uploadCheckpointOnSignIn();
                     void synchronizeAchievements(user.uid);
@@ -15720,6 +15834,7 @@ if (configured) {
                     $('bubbleResumeCloudButton').style.display = 'none';
                 showAchievementCloudStatus('🏆 Achievements saved locally. Log in to sync.');
                 themeStatus('🎨 Colour settings saved locally.');
+                unlockStatus('🧩 Puzzle completion and mode unlocks are saved locally. Log in to sync.');
             }
         });
         getRedirectResult(auth).catch(err => { console.warn(err); cloudStatus('Google log in: ' + err.message); });
