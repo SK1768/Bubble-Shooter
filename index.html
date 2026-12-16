@@ -5005,24 +5005,34 @@ function skBubbleTrail(b){
  b.trailX=b.x;b.trailY=b.y;
  particles.push({x:b.x,y:b.y,vx:0,vy:0,gravity:0,life:.64,color:b.color||"#e8f7ff",size:6});
 }
-let skArcadeRows=0,skArcadeRemaining=18;
+const SK_ARCADE_ROW_INTERVAL = 7;
+let skArcadeRows=0,skArcadeRemaining=SK_ARCADE_ROW_INTERVAL;
 function skStartArcade(){
- if(!skPuzzleUnlocked())return;
+ if(!skPuzzleUnlocked()||isLoading)return;
  isArcadeMode=true;isPuzzleR=false;isCampaignMode=false;isDailyPuzzle=false;isSecretLevel=false;containerMode=false;container_mode=false;
- skPlaylistAutoStart(); lives=1; startMode("puzzle"); ammo=Infinity;updateAmmo();setBrowserTitle("🕹️ SK's Bubble Shooter — Arcade");startHurryTimer();
+ skPlaylistAutoStart();
+ showSecretText('Loading: Arcade Mode...',2500);
+ fadeTransition(()=>{
+  lives=1;startMode("puzzle");ammo=Infinity;updateAmmo();setBrowserTitle("🕹️ SK's Bubble Shooter — Arcade");startHurryTimer();
+ },2500,false);
 }
 function skArcadeRow(r){for(let c=0;c<(r%2?10:11);c++){bubbles.push({row:r,col:c,...getGridCoords(r,c),color:ALL_COLORS[Math.floor(Math.random()*Math.min(8,4+Math.floor(skArcadeRows/8)))]});}}
-function skSetupArcade(){skArcadeRows=0;skArcadeRemaining=18;for(let r=0;r<4;r++)skArcadeRow(r);}
+function skSetupArcade(){
+ skArcadeRows=0;skArcadeRemaining=SK_ARCADE_ROW_INTERVAL;
+ lastTimeMs=performance.now();
+ panicMode=false;panicTriggered=false;panicFade=0;
+ for(let r=0;r<4;r++)skArcadeRow(r);
+}
 function skArcadeAddRows(){
  // Maintain even/odd hex-grid adjacency when scrolling the grid.
  for(const b of bubbles){b.row+=2;Object.assign(b,getGridCoords(b.row,b.col));}
  skArcadeRow(0);skArcadeRow(1);skArcadeRows+=2;initialBubbleCount=bubbles.length;
- skArcadeRemaining=Math.max(5,18-skArcadeRows*.28);updateAmmo();updateProgressBar();
+ skArcadeRemaining=SK_ARCADE_ROW_INTERVAL;updateAmmo();updateProgressBar();
  if(bubbles.some(b=>b.y>=DEADLINE))triggerFail("The arcade bubbles reached the red line!");
 }
 function skArcadeTick(dt){
- if(gameOver||gameWin||!gameRunning)return;
- skArcadeRemaining=Math.max(0,skArcadeRemaining-Math.min(.25,Math.max(0,dt)));
+ if(gameOver||gameWin||!gameRunning||isPaused||isLoading)return;
+ skArcadeRemaining=Math.max(0,skArcadeRemaining-Math.max(0,Number.isFinite(dt)?dt:0));
  if(skArcadeRemaining<=0&&!projectiles.length&&!chainPopActive&&!conversionQueue.length&&!winPending)skArcadeAddRows();
 }
 window.addEventListener("DOMContentLoaded",skUpdateUnlocks);
@@ -5457,9 +5467,10 @@ function updateLivesUI() {
     const inner = document.getElementById('livesInner');
     if (!livesContainer || !outer || !inner)
         return;
-    livesContainer.style.display = isArcadeMode ? "none" : "block";
-    outer.style.display = isArcadeMode ? "none" : "flex";
-    if (isPlaytesting || isDailyPuzzle) {
+    livesContainer.style.display = "block";
+    outer.style.display = "flex";
+    if (isPlaytesting || isDailyPuzzle || isArcadeMode) {
+        inner.classList.remove('tick-pulse');
         inner.innerText = "❤️-";
         outer.style.color = "#888";
         outer.style.textShadow = "0 0 8px #888";
@@ -6597,7 +6608,7 @@ function skTryTransferWinCoins() {
     }, 80);
 }
 function skBeginCoinTransfer() {
-    if (skCoinTransferRunning || skCoinTransferFinished || !skLevelCoinSummary || gameOver)
+    if (skCoinTransferRunning || skCoinTransferFinished || !skLevelCoinSummary || (gameOver && !isArcadeMode))
         return;
     const amount = Math.max(0, Math.floor(skLevelCoinSummary.total));
     const oldBalance = skShop.coins;
@@ -6684,6 +6695,25 @@ function skBeginCoinTransfer() {
 function skFailLevelCoins() {
     if (skFailedCoinBurstPlayed || skCoinTransferFinished || isPlaytesting || isCustomMode)
         return;
+    if (isArcadeMode) {
+        if (skCoinTransferRunning) return;
+        // Settle the actual earned pot, including coins still in flight and
+        // the multipliers active at failure. Arcade earns no +50 win bonus.
+        const base = Math.max(0, Math.floor(skLevelCoinsEarned));
+        const streak = Math.max(0, Math.floor(Number(streakCount) || 0));
+        const perfect = Math.max(0, Math.floor(Number(perfectStreak) || 0));
+        const total = Math.min(Number.MAX_SAFE_INTEGER, base * Math.max(1, streak) * Math.max(1, perfect));
+        skLevelCoinSummary = { base, streak, perfect, total };
+        skCoinTransferPreviewStarted = false;
+        skCoinAnimationGeneration++;
+        skCoinFlightsPending = 0;
+        document.querySelectorAll('.skFlyingCoin[data-sk-level-coin]').forEach(el => el.remove());
+        skLevelCoinPot = base;
+        // Banks synchronously, before animating. Do not mark this as a win,
+        // so subsequent exit/start calls cannot settle the reward twice.
+        skBeginCoinTransfer();
+        return;
+    }
     skFailedCoinBurstPlayed = true;
     skCoinTransferPreviewStarted = false;
     skUpdateMultiplierPreview();
@@ -8118,7 +8148,8 @@ function updatePanicState() {
     const lowAmmo = ammo < 10;
     const lowLives = lives > 0 && lives <= 3;
     const timerPanic = isCampaignMode && Math.ceil(campaignTimer) <= 20;
-    const shouldPanic = nearRedLine || lowAmmo || timerPanic || lowLives || containerPanic;
+    // Arcade has no life or ammo limit; only the grid approaching the red line is dangerous.
+    const shouldPanic = isArcadeMode ? nearRedLine : (nearRedLine || lowAmmo || timerPanic || lowLives || containerPanic);
     if (shouldPanic && !panicMode) {
         panicMode = true;
         if (!panicTriggered) {
@@ -9048,8 +9079,8 @@ canvas.addEventListener('mousedown', e => {
         setPause(false);
         return;
     }
-    // Never advance a won level before every earned coin is transferred.
-    if (gameWin && skWinCoinsPaid && !skCoinTransferFinished) {
+    // Wait for the wallet animation after a win or an Arcade game over.
+    if (((gameWin && skWinCoinsPaid) || (isArcadeMode && gameOver && skLevelCoinSummary)) && !skCoinTransferFinished) {
         skPowerMessage('🪙 Transferring coins...');
         return;
     }
@@ -9235,6 +9266,7 @@ function setPause(state) {
         skCannonLastShotTime += performance.now() - skCannonPauseStart;
         skCannonPauseStart = 0;
     }
+    if (isArcadeMode && state !== isPaused) lastTimeMs = performance.now();
     isPaused = state;
     skMusicSetBlock("solo",Boolean(state));
     document.body.classList.toggle('container-flight-paused', isPaused);
@@ -10516,6 +10548,7 @@ function update() {
     skFinishPopBatchIfReady();
     if (inner &&
         !isPlaytesting &&
+        !isArcadeMode &&
         !gameOver &&
         !gameWin &&
         lives > 0 &&
@@ -10542,6 +10575,7 @@ function update() {
     }
     // 🫀 HEARTBEAT SFX (sync with pulse)
     if (!isPlaytesting &&
+        !isArcadeMode &&
         !isPaused &&
         !gameOver &&
         !gameWin &&
@@ -11440,8 +11474,9 @@ function draw() {
         else if (gameOver) {
             const label = lives <= 0 ? 'GAME OVER!' : isPlaytesting ? 'CUSTOM LEVEL FAILED!' : isDailyPuzzle ? 'DAILY PUZZLE FAILED!' : `LEVEL ${fmt(level)} FAILED!`;
             arcadeCard(label, ':(', '#ff5c70', [gameOverReason || 'The level was not completed',
-                lives > 0 && !isDailyPuzzle && !isPlaytesting ? `❤️ -1  (❤️${lives} remaining)` : lives <= 0 ? 'You lost all your lives!' : '',
-                lives <= 0 || isDailyPuzzle ? 'Click to return to menu' : isPlaytesting ? 'Click to continue' : 'Click to retry']);
+                isArcadeMode && skLevelCoinSummary ? `🪙 COINS EARNED: +${skLevelCoinSummary.total.toLocaleString()}` : isArcadeMode ? '' : lives > 0 && !isDailyPuzzle && !isPlaytesting ? `❤️ -1  (❤️${lives} remaining)` : lives <= 0 ? 'You lost all your lives!' : '',
+                isArcadeMode && skCoinTransferFinished && skLevelCoinSummary ? '✅ COINS TRANSFERRED!' : '',
+                isArcadeMode && skLevelCoinSummary && !skCoinTransferFinished ? '🪙 Transferring coins...' : lives <= 0 || isDailyPuzzle ? 'Click to return to menu' : isPlaytesting ? 'Click to continue' : 'Click to retry']);
         }
         else {
             const label = isPlaytesting ? 'CUSTOM LEVEL COMPLETE!' : isDailyPuzzle ? 'DAILY PUZZLE COMPLETE!' : `LEVEL ${fmt(level)} COMPLETE!`;
